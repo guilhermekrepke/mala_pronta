@@ -1,3 +1,5 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+
 export type TripContext =
   | "beach"
   | "stay"
@@ -179,7 +181,7 @@ function openDatabase() {
   return databasePromise;
 }
 
-export async function getTrips(): Promise<Trip[]> {
+export async function getLocalTrips(): Promise<Trip[]> {
   const database = await openDatabase();
   return new Promise((resolve, reject) => {
     const request = database.transaction("trips", "readonly").objectStore("trips").getAll();
@@ -191,35 +193,46 @@ export async function getTrips(): Promise<Trip[]> {
   });
 }
 
-export async function getTrip(id: string): Promise<Trip | undefined> {
-  const database = await openDatabase();
-  return new Promise((resolve, reject) => {
-    const request = database.transaction("trips", "readonly").objectStore("trips").get(id);
-    request.onsuccess = () => resolve(request.result as Trip | undefined);
-    request.onerror = () => reject(request.error ?? new Error("Não foi possível carregar esta viagem."));
-  });
+export async function getTrips(client: SupabaseClient, userId: string): Promise<Trip[]> {
+  const { data, error } = await client
+    .from("trips")
+    .select("data")
+    .eq("user_id", userId)
+    .order("updated_at", { ascending: false });
+
+  if (error) throw new Error(`Não foi possível carregar as viagens: ${error.message}`);
+  return data.map((row) => row.data as Trip);
 }
 
-export async function saveTrip(trip: Trip) {
-  const database = await openDatabase();
-  return new Promise<void>((resolve, reject) => {
-    const transaction = database.transaction("trips", "readwrite");
-    transaction.objectStore("trips").put(trip);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error("Não foi possível salvar a viagem."));
-    transaction.onabort = () => reject(transaction.error ?? new Error("O salvamento da viagem foi cancelado."));
-  });
+export async function getTrip(client: SupabaseClient, userId: string, id: string): Promise<Trip | undefined> {
+  const { data, error } = await client
+    .from("trips")
+    .select("data")
+    .eq("user_id", userId)
+    .eq("id", id)
+    .maybeSingle();
+
+  if (error) throw new Error(`Não foi possível carregar esta viagem: ${error.message}`);
+  return data?.data as Trip | undefined;
 }
 
-export async function removeTrip(id: string) {
-  const database = await openDatabase();
-  return new Promise<void>((resolve, reject) => {
-    const transaction = database.transaction("trips", "readwrite");
-    transaction.objectStore("trips").delete(id);
-    transaction.oncomplete = () => resolve();
-    transaction.onerror = () => reject(transaction.error ?? new Error("Não foi possível excluir a viagem."));
-    transaction.onabort = () => reject(transaction.error ?? new Error("A exclusão da viagem foi cancelada."));
-  });
+export async function saveTrip(client: SupabaseClient, userId: string, trip: Trip) {
+  const { error } = await client.from("trips").upsert(
+    {
+      id: trip.id,
+      user_id: userId,
+      data: trip,
+      updated_at: trip.updatedAt,
+    },
+    { onConflict: "id" },
+  );
+
+  if (error) throw new Error(`Não foi possível salvar a viagem: ${error.message}`);
+}
+
+export async function removeTrip(client: SupabaseClient, userId: string, id: string) {
+  const { error } = await client.from("trips").delete().eq("user_id", userId).eq("id", id);
+  if (error) throw new Error(`Não foi possível excluir a viagem: ${error.message}`);
 }
 
 export function getTripProgress(trip: Trip) {

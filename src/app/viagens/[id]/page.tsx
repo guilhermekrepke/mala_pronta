@@ -30,6 +30,7 @@ import { useParams, useRouter } from "next/navigation";
 import { Suspense } from "react";
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { VoiceInput } from "@/components/VoiceInput";
+import { useAuth } from "@/components/AuthProvider";
 import {
   ChecklistCategory,
   createId,
@@ -68,10 +69,11 @@ export default function TripChecklistPage() {
 function TripChecklistContent() {
   const params = useParams<{ id: string }>();
   const router = useRouter();
+  const { client, user, loading: authLoading, configured } = useAuth();
   const tripId = params.id;
   const tripRef = useRef<Trip | null>(null);
   const [trip, setTrip] = useState<Trip | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loadedTripKey, setLoadedTripKey] = useState("");
   const [error, setError] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error">("saved");
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -89,18 +91,28 @@ function TripChecklistContent() {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "pending" | "done">("all");
   const saveVersion = useRef(0);
+  const loading = authLoading || loadedTripKey !== `${user?.id ?? ""}:${tripId}`;
 
   useEffect(() => {
+    if (authLoading) return;
+    const userId = user?.id;
+    if (!configured || !client || !userId) {
+      router.replace("/");
+      return;
+    }
+
     let active = true;
-    getTrip(tripId)
+    const requestKey = `${userId}:${tripId}`;
+    getTrip(client, userId, tripId)
       .then((loadedTrip) => {
         if (!active) return;
         if (!loadedTrip) {
-          setError("Esta viagem não foi encontrada neste aparelho.");
+          setError("Esta viagem não foi encontrada na sua conta.");
           return;
         }
         tripRef.current = loadedTrip;
         setTrip(loadedTrip);
+        setError("");
         setExpanded(loadedTrip.categories.slice(0, 2).map((category) => category.id));
         setQuickCategory(loadedTrip.categories[0]?.id ?? "");
         setTripNameDraft(loadedTrip.name);
@@ -110,23 +122,23 @@ function TripChecklistContent() {
         setError(reason instanceof Error ? reason.message : "Não foi possível carregar esta viagem."),
       )
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) setLoadedTripKey(requestKey);
       });
     return () => {
       active = false;
     };
-  }, [tripId]);
+  }, [authLoading, client, configured, router, tripId, user?.id]);
 
   function updateTrip(update: (current: Trip) => Trip) {
     const current = tripRef.current;
-    if (!current) return;
+    if (!current || !client || !user) return;
     const updated = { ...update(current), updatedAt: new Date().toISOString() };
     tripRef.current = updated;
     setTrip(updated);
     setError("");
     setSaveStatus("saving");
     const version = ++saveVersion.current;
-    saveTrip(updated)
+    saveTrip(client, user.id, updated)
       .then(() => {
         if (version === saveVersion.current) setSaveStatus("saved");
       })
@@ -245,9 +257,10 @@ function TripChecklistContent() {
   }
 
   async function deleteTrip() {
-    if (!window.confirm("Excluir esta viagem e o checklist salvo neste aparelho?")) return;
+    if (!client || !user) return;
+    if (!window.confirm("Excluir esta viagem e o checklist salvo na sua conta?")) return;
     try {
-      await removeTrip(tripId);
+      await removeTrip(client, user.id, tripId);
       router.push("/");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Não foi possível excluir a viagem.");
@@ -263,7 +276,7 @@ function TripChecklistContent() {
     }
   }
 
-  if (loading) {
+  if (authLoading || loading) {
     return (
       <main className="min-h-screen px-5 py-8">
         <div className="mx-auto max-w-4xl">

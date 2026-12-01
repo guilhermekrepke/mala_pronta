@@ -10,6 +10,7 @@ import {
   LuCompass as Compass,
   LuHotel,
   LuLuggage as Luggage,
+  LuLogOut as LogOut,
   LuMapPin as MapPin,
   LuPlus as Plus,
   LuSnowflake,
@@ -24,12 +25,15 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { VoiceInput } from "@/components/VoiceInput";
+import { AuthScreen } from "@/components/AuthScreen";
+import { useAuth } from "@/components/AuthProvider";
 import {
   contextOptions,
   createId,
   findCategoryIndex,
   formatCountdown,
   getCountdownDays,
+  getLocalTrips,
   getTripProgress,
   getTrips,
   makeStarterCategories,
@@ -50,25 +54,51 @@ const contextIcons: Record<TripContext, IconType> = {
 
 export default function Home() {
   const router = useRouter();
+  const { client, user, loading: authLoading, error: authError } = useAuth();
   const [trips, setTrips] = useState<Trip[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [loadedUserId, setLoadedUserId] = useState<string | null>(null);
+  const [localTrips, setLocalTrips] = useState<Trip[]>([]);
   const [showCreate, setShowCreate] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [error, setError] = useState("");
   const [tripName, setTripName] = useState("");
   const [destination, setDestination] = useState("");
   const [departureDate, setDepartureDate] = useState("");
   const [contexts, setContexts] = useState<TripContext[]>([]);
   const [userItems, setUserItems] = useState("");
+  const loading = Boolean(user && loadedUserId !== user.id);
 
   useEffect(() => {
-    getTrips()
-      .then(setTrips)
+    let active = true;
+    const userId = user?.id;
+    if (!client || !userId) return () => { active = false; };
+
+    getTrips(client, userId)
+      .then((loadedTrips) => {
+        if (!active) return;
+        setTrips(loadedTrips);
+        setLoadedUserId(userId);
+      })
+      .catch((reason: unknown) => {
+        if (!active) return;
+        setTrips([]);
+        setError(reason instanceof Error ? reason.message : "Não foi possível carregar as viagens.");
+        setLoadedUserId(userId);
+      });
+
+    getLocalTrips()
+      .then((loadedLocalTrips) => {
+        if (active) setLocalTrips(loadedLocalTrips);
+      })
       .catch((reason: unknown) =>
-        setError(reason instanceof Error ? reason.message : "Não foi possível carregar as viagens."),
-      )
-      .finally(() => setLoading(false));
-  }, []);
+        active && setError(reason instanceof Error ? reason.message : "Não foi possível verificar as listas deste aparelho."),
+      );
+
+    return () => {
+      active = false;
+    };
+  }, [client, user?.id]);
 
   useEffect(() => {
     if (!showCreate) return;
@@ -108,6 +138,7 @@ export default function Home() {
 
   async function createTrip(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!client || !user) return;
     setSaving(true);
     setError("");
 
@@ -144,7 +175,7 @@ export default function Home() {
     };
 
     try {
-      await saveTrip(trip);
+      await saveTrip(client, user.id, trip);
       setShowCreate(false);
       setSaving(false);
       router.push(`/viagens/${trip.id}`);
@@ -152,6 +183,31 @@ export default function Home() {
       setError(reason instanceof Error ? reason.message : "Não foi possível criar a viagem.");
       setSaving(false);
     }
+  }
+
+  async function importLocalTrips() {
+    if (!client || !user) return;
+    setImporting(true);
+    setError("");
+
+    try {
+      const existingIds = new Set(trips.map((trip) => trip.id));
+      for (const trip of localTrips) {
+        if (!existingIds.has(trip.id)) await saveTrip(client, user.id, trip);
+      }
+      setTrips(await getTrips(client, user.id));
+      setLocalTrips([]);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Não foi possível importar as listas deste aparelho.");
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  async function signOut() {
+    if (!client) return;
+    const { error: signOutError } = await client.auth.signOut();
+    if (signOutError) setError(`Não foi possível sair da conta: ${signOutError.message}`);
   }
 
   function openCreate() {
@@ -164,6 +220,29 @@ export default function Home() {
     setShowCreate(true);
   }
 
+  if (authLoading) {
+    return <main className="grid min-h-screen place-items-center text-sm text-stone-500">Verificando sua conta...</main>;
+  }
+
+  if (!client) {
+    return (
+      <main className="grid min-h-screen place-items-center px-5 py-10">
+        <section className="w-full max-w-lg rounded-[28px] border border-[#292433] bg-[#0f0d15] p-6 sm:p-8">
+          <h1 className="text-2xl text-[#f4f7f5]">Conecte o Mala Pronta ao Supabase</h1>
+          <p className="mt-3 text-sm leading-6 text-stone-500">
+            Crie um projeto no Supabase, copie a URL e a chave publicável para o arquivo <code>.env.local</code>
+            e execute o SQL de <code>supabase/schema.sql</code> no SQL Editor do projeto.
+          </p>
+          <p className="mt-4 text-sm leading-6 text-stone-500">
+            Use <code>.env.example</code> como modelo. Depois reinicie o servidor com <code>npm run dev</code>.
+          </p>
+        </section>
+      </main>
+    );
+  }
+
+  if (!user) return <AuthScreen client={client} initialError={authError} />;
+
   return (
     <main className="min-h-screen pb-16">
       <header className="mx-auto flex w-full max-w-6xl items-center justify-between px-5 py-5 sm:px-8">
@@ -173,15 +252,22 @@ export default function Home() {
           </span>
           <span className="font-display text-[17px] tracking-tight text-[#233b30]">mala pronta</span>
         </Link>
-        <button
-          type="button"
-          onClick={openCreate}
-          className="font-display inline-flex min-h-11 items-center gap-2 rounded-full bg-[#29CC81] px-4 text-sm text-[#03180B] shadow-sm transition hover:bg-[#ff75a9] sm:px-5"
-        >
-          <Plus size={17} />
-          <span className="hidden sm:inline">Nova viagem</span>
-          <span className="sm:hidden">Nova</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={signOut} className="inline-flex min-h-10 items-center gap-2 rounded-full px-3 text-xs text-stone-500 hover:bg-white/10 hover:text-[#f4f7f5]">
+            <LogOut size={15} />
+            <span className="hidden sm:inline">{user.email}</span>
+            <span className="sm:hidden">Sair</span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreate}
+            className="font-display inline-flex min-h-11 items-center gap-2 rounded-full bg-[#29CC81] px-4 text-sm text-[#03180B] shadow-sm transition hover:bg-[#ff75a9] sm:px-5"
+          >
+            <Plus size={17} />
+            <span className="hidden sm:inline">Nova viagem</span>
+            <span className="sm:hidden">Nova</span>
+          </button>
+        </div>
       </header>
 
       <div className="mx-auto w-full max-w-6xl px-5 sm:px-8">
@@ -212,7 +298,7 @@ export default function Home() {
             </button>
           </div>
           <div className="relative mt-8 flex flex-wrap gap-2 sm:mt-10">
-            {["Sugestões editáveis", "Salvo neste aparelho", "Feito para celular"].map((item) => (
+            {["Sugestões editáveis", "Sincronizado na nuvem", "Feito para celular"].map((item) => (
               <span key={item} className="rounded-full border border-white/15 bg-white/[0.07] px-3 py-1.5 text-xs text-[#e2ebe4]">
                 {item}
               </span>
@@ -237,6 +323,20 @@ export default function Home() {
               </button>
             )}
           </div>
+
+          {localTrips.some((trip) => !trips.some((savedTrip) => savedTrip.id === trip.id)) && (
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#292433] bg-[#0f0d15] p-4">
+              <p className="text-sm text-stone-400">Há listas antigas salvas neste aparelho que ainda não estão na nuvem.</p>
+              <button
+                type="button"
+                disabled={importing}
+                onClick={importLocalTrips}
+                className="min-h-10 rounded-full bg-[#29CC81] px-4 text-xs font-semibold text-[#03180B] hover:bg-[#ff75a9] disabled:opacity-60"
+              >
+                {importing ? "Importando..." : "Importar para esta conta"}
+              </button>
+            </div>
+          )}
 
           {error && !showCreate && (
             <div role="alert" className="mt-5 rounded-2xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
@@ -315,14 +415,14 @@ export default function Home() {
               <div className="mt-4 flex flex-wrap items-center gap-x-5 gap-y-2 rounded-2xl bg-[#eeeee7] px-4 py-3 text-xs text-stone-600">
                 <span className="font-semibold text-[#384b3e]">{stats.totalTrips} {stats.totalTrips === 1 ? "viagem" : "viagens"}</span>
                 <span>{stats.completedItems} de {stats.totalItems} itens já separados</span>
-                <span className="inline-flex items-center gap-1.5"><Check size={13} className="text-[#4d765b]" /> Progresso salvo no aparelho</span>
+                <span className="inline-flex items-center gap-1.5"><Check size={13} className="text-[#4d765b]" /> Progresso sincronizado</span>
               </div>
             </>
           )}
         </section>
 
         <footer className="mt-12 flex flex-wrap items-center justify-between gap-3 border-t border-[#e5e3d9] pt-5 text-xs text-stone-500">
-          <span>Mala Pronta · Seus planos ficam no seu aparelho.</span>
+          <span>Mala Pronta · Seus planos ficam salvos na sua conta.</span>
           <span className="inline-flex items-center gap-1.5"><CircleHelp size={13} /> Uma lista flexível, do seu jeito.</span>
         </footer>
       </div>
