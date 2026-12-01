@@ -4,6 +4,27 @@ import { FormEvent, useState } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { LuLuggage as Luggage } from "react-icons/lu";
 
+function getAuthErrorMessage(error: { message: string; code?: string }) {
+  switch (error.code) {
+    case "over_email_send_rate_limit":
+      return "Limite de envio de e-mails excedido. Aguarde alguns minutos antes de tentar novamente.";
+    case "over_request_rate_limit":
+      return "Muitas tentativas. Aguarde alguns minutos antes de tentar novamente.";
+    case "email_address_invalid":
+      return "Informe um endereço de e-mail válido.";
+    case "weak_password":
+      return "Use uma senha mais forte.";
+    case "email_not_confirmed":
+      return "Confirme seu e-mail antes de entrar.";
+    case "invalid_credentials":
+      return "E-mail ou senha incorretos.";
+    case "user_already_exists":
+      return "Já existe uma conta com este e-mail.";
+    default:
+      return error.message;
+  }
+}
+
 export function AuthScreen({
   client,
   initialError,
@@ -30,7 +51,7 @@ export function AuthScreen({
         : await client.auth.signInWithPassword({ email: email.trim(), password });
 
       if (result.error) {
-        setError(result.error.message);
+        setError(getAuthErrorMessage(result.error));
         return;
       }
 
