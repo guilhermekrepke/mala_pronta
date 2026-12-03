@@ -17,6 +17,7 @@ import {
   LuSparkles as Sparkles,
   LuTentTree,
   LuTrees,
+  LuWallet as Wallet,
   LuWaves,
   LuX as X,
 } from "react-icons/lu";
@@ -40,6 +41,7 @@ import {
   saveTrip,
   splitUserItems,
   Trip,
+  TripListItem,
   TripContext,
 } from "@/lib/trips";
 
@@ -55,7 +57,7 @@ const contextIcons: Record<TripContext, IconType> = {
 export default function Home() {
   const router = useRouter();
   const { client, user, loading: authLoading, error: authError } = useAuth();
-  const [trips, setTrips] = useState<Trip[]>([]);
+  const [trips, setTrips] = useState<TripListItem[]>([]);
   const [loadedUserId, setLoadedUserId] = useState<string | null>(null);
   const [localTrips, setLocalTrips] = useState<Trip[]>([]);
   const [showCreate, setShowCreate] = useState(false);
@@ -121,7 +123,7 @@ export default function Home() {
   const nextTripId = useMemo(() => {
     const upcoming = trips
       .map((trip) => ({ trip, days: getCountdownDays(trip.departureDate) }))
-      .filter((entry): entry is { trip: Trip; days: number } => entry.days !== null && entry.days >= 0)
+      .filter((entry): entry is { trip: TripListItem; days: number } => entry.days !== null && entry.days >= 0)
       .sort((a, b) => a.days - b.days);
     return upcoming[0]?.trip.id ?? null;
   }, [trips]);
@@ -253,6 +255,13 @@ export default function Home() {
           <span className="font-display text-[17px] tracking-tight text-[#233b30]">mala pronta</span>
         </Link>
         <div className="flex items-center gap-2">
+          <Link
+            href="/bolso"
+            className="inline-flex min-h-10 items-center gap-2 rounded-full px-3 text-xs text-stone-500 hover:bg-white/10 hover:text-[#f4f7f5]"
+          >
+            <Wallet size={15} />
+            <span>Meu Bolso</span>
+          </Link>
           <button type="button" onClick={signOut} className="inline-flex min-h-10 items-center gap-2 rounded-full px-3 text-xs text-stone-500 hover:bg-white/10 hover:text-[#f4f7f5]">
             <LogOut size={15} />
             <span className="hidden sm:inline">{user.email}</span>
@@ -391,6 +400,11 @@ export default function Home() {
                       <p className="mt-1 flex min-h-5 items-center gap-1.5 text-sm text-stone-500">
                         {trip.destination ? <><MapPin size={14} />{trip.destination}</> : "Checklist pessoal"}
                       </p>
+                      {trip.shareAccess !== "owner" && (
+                        <span className="mt-2 inline-flex rounded-full bg-[#e9eee7] px-2.5 py-1 text-[11px] font-medium text-[#315746]">
+                          Compartilhada · {trip.shareAccess === "edit" ? "pode editar" : "somente leitura"}
+                        </span>
+                      )}
                       <div className="mt-5">
                         <div className="mb-2 flex items-center justify-between text-xs">
                           <span className="font-medium text-stone-600">Progresso da mala</span>

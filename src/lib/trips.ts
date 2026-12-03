@@ -31,6 +31,9 @@ export type Trip = {
   updatedAt: string;
 };
 
+export type TripPermission = "owner" | "read" | "edit";
+export type TripListItem = Trip & { shareAccess: TripPermission };
+
 export const contextOptions: {
   id: TripContext;
   name: string;
@@ -193,45 +196,109 @@ export async function getLocalTrips(): Promise<Trip[]> {
   });
 }
 
-export async function getTrips(client: SupabaseClient, userId: string): Promise<Trip[]> {
+export async function getTrips(client: SupabaseClient, userId: string): Promise<TripListItem[]> {
   const { data, error } = await client
     .from("trips")
-    .select("data")
-    .eq("user_id", userId)
+    .select("id, user_id, data")
     .order("updated_at", { ascending: false });
 
   if (error) throw new Error(`Não foi possível carregar as viagens: ${error.message}`);
-  return data.map((row) => row.data as Trip);
+
+  const { data: memberships, error: membershipError } = await client
+    .from("trip_memberships")
+    .select("trip_id, access_level")
+    .eq("user_id", userId);
+
+  if (membershipError) throw new Error(`Não foi possível carregar as viagens compartilhadas: ${membershipError.message}`);
+  const accessByTripId = new Map<string, TripPermission>(
+    memberships.map((membership) => [membership.trip_id, membership.access_level as TripPermission]),
+  );
+
+  return data.map((row) => {
+    const shareAccess = row.user_id === userId ? "owner" : accessByTripId.get(row.id);
+    if (!shareAccess) throw new Error("Uma viagem visível não tem uma permissão válida.");
+    return { ...(row.data as Trip), id: row.id, shareAccess };
+  });
 }
 
-export async function getTrip(client: SupabaseClient, userId: string, id: string): Promise<Trip | undefined> {
+export async function getTrip(client: SupabaseClient, id: string): Promise<Trip | undefined> {
   const { data, error } = await client
     .from("trips")
-    .select("data")
-    .eq("user_id", userId)
+    .select("id, data")
     .eq("id", id)
     .maybeSingle();
 
   if (error) throw new Error(`Não foi possível carregar esta viagem: ${error.message}`);
-  return data?.data as Trip | undefined;
+  return data ? { ...(data.data as Trip), id: data.id } : undefined;
 }
 
-export async function saveTrip(client: SupabaseClient, userId: string, trip: Trip) {
-  const { error } = await client.from("trips").upsert(
-    {
-      id: trip.id,
-      user_id: userId,
-      data: trip,
-      updated_at: trip.updatedAt,
-    },
-    { onConflict: "id" },
-  );
+export async function getTripPermission(
+  client: SupabaseClient,
+  userId: string,
+  id: string,
+): Promise<TripPermission | null> {
+  const { data: trip, error: tripError } = await client
+    .from("trips")
+    .select("user_id")
+    .eq("id", id)
+    .maybeSingle();
 
+  if (tripError) throw new Error(`Não foi possível verificar o acesso à viagem: ${tripError.message}`);
+  if (!trip) return null;
+  if (trip.user_id === userId) return "owner";
+
+  const { data: membership, error: membershipError } = await client
+    .from("trip_memberships")
+    .select("access_level")
+    .eq("trip_id", id)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (membershipError) throw new Error(`Não foi possível verificar sua permissão: ${membershipError.message}`);
+  return membership?.access_level === "read" || membership?.access_level === "edit"
+    ? membership.access_level
+    : null;
+}
+
+export async function saveTrip(
+  client: SupabaseClient,
+  userId: string,
+  trip: Trip,
+  expectedUpdatedAt?: string,
+) {
+  const { data: existingTrip, error: lookupError } = await client
+    .from("trips")
+    .select("id")
+    .eq("id", trip.id)
+    .maybeSingle();
+
+  if (lookupError) throw new Error(`Não foi possível verificar a viagem: ${lookupError.message}`);
+
+  if (existingTrip) {
+    let updateQuery = client
+      .from("trips")
+      .update({ data: trip, updated_at: trip.updatedAt })
+      .eq("id", trip.id);
+    if (expectedUpdatedAt) updateQuery = updateQuery.eq("updated_at", expectedUpdatedAt);
+    const { data: updatedTrip, error } = await updateQuery.select("id").maybeSingle();
+    if (error) throw new Error(`Não foi possível salvar a viagem: ${error.message}`);
+    if (!updatedTrip) {
+      throw new Error("Conflito: esta viagem foi alterada por outra pessoa. Recarregue o checklist antes de continuar.");
+    }
+    return;
+  }
+
+  const { error } = await client.from("trips").insert({
+    id: trip.id,
+    user_id: userId,
+    data: trip,
+    updated_at: trip.updatedAt,
+  });
   if (error) throw new Error(`Não foi possível salvar a viagem: ${error.message}`);
 }
 
-export async function removeTrip(client: SupabaseClient, userId: string, id: string) {
-  const { error } = await client.from("trips").delete().eq("user_id", userId).eq("id", id);
+export async function removeTrip(client: SupabaseClient, id: string) {
+  const { error } = await client.from("trips").delete().eq("id", id).select("id").single();
   if (error) throw new Error(`Não foi possível excluir a viagem: ${error.message}`);
 }
 

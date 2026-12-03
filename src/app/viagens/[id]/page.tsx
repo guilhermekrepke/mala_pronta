@@ -18,6 +18,7 @@ import {
   LuPlus as Plus,
   LuSave as Save,
   LuShirt as Shirt,
+  LuShare2 as Share2,
   LuTag as Tag,
   LuTentTree as TentTree,
   LuTrash2 as Trash2,
@@ -31,17 +32,20 @@ import { Suspense } from "react";
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from "react";
 import { VoiceInput } from "@/components/VoiceInput";
 import { useAuth } from "@/components/AuthProvider";
+import { TripShareDialog } from "@/components/TripShareDialog";
 import {
   ChecklistCategory,
   createId,
   formatCountdown,
   getCountdownDays,
   getTrip,
+  getTripPermission,
   getTripProgress,
   removeTrip,
   saveTrip,
   splitUserItems,
   Trip,
+  TripPermission,
 } from "@/lib/trips";
 
 function getCategoryIcon(name: string) {
@@ -73,6 +77,8 @@ function TripChecklistContent() {
   const tripId = params.id;
   const tripRef = useRef<Trip | null>(null);
   const [trip, setTrip] = useState<Trip | null>(null);
+  const [permission, setPermission] = useState<TripPermission | null>(null);
+  const [showShareDialog, setShowShareDialog] = useState(false);
   const [loadedTripKey, setLoadedTripKey] = useState("");
   const [error, setError] = useState("");
   const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error">("saved");
@@ -91,6 +97,9 @@ function TripChecklistContent() {
   const [selectedCategoryId, setSelectedCategoryId] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "pending" | "done">("all");
   const saveVersion = useRef(0);
+  const expectedUpdatedAt = useRef("");
+  const saveQueue = useRef<Promise<void>>(Promise.resolve());
+  const pendingSave = useRef(false);
   const loading = authLoading || loadedTripKey !== `${user?.id ?? ""}:${tripId}`;
 
   useEffect(() => {
@@ -103,15 +112,17 @@ function TripChecklistContent() {
 
     let active = true;
     const requestKey = `${userId}:${tripId}`;
-    getTrip(client, userId, tripId)
-      .then((loadedTrip) => {
+    Promise.all([getTrip(client, tripId), getTripPermission(client, userId, tripId)])
+      .then(([loadedTrip, loadedPermission]) => {
         if (!active) return;
-        if (!loadedTrip) {
+        if (!loadedTrip || !loadedPermission) {
           setError("Esta viagem não foi encontrada na sua conta.");
           return;
         }
         tripRef.current = loadedTrip;
+        expectedUpdatedAt.current = loadedTrip.updatedAt;
         setTrip(loadedTrip);
+        setPermission(loadedPermission);
         setError("");
         setExpanded(loadedTrip.categories.slice(0, 2).map((category) => category.id));
         setQuickCategory(loadedTrip.categories[0]?.id ?? "");
@@ -129,23 +140,101 @@ function TripChecklistContent() {
     };
   }, [authLoading, client, configured, router, tripId, user?.id]);
 
+  const activeTripId = trip?.id;
+
+  useEffect(() => {
+    if (!client || !activeTripId || !permission) return;
+
+    const channel = client
+      .channel(`trip-updates-${activeTripId}`)
+      .on(
+        "postgres_changes",
+        { event: "UPDATE", schema: "public", table: "trips", filter: `id=eq.${activeTripId}` },
+        (payload) => {
+          if (pendingSave.current) return;
+          const row = payload.new as { data?: unknown; updated_at?: unknown };
+          if (
+            typeof row.updated_at !== "string" ||
+            typeof row.data !== "object" ||
+            row.data === null
+          ) return;
+          const incomingData = row.data as Trip;
+          const incomingTime = Date.parse(row.updated_at);
+          const currentTime = Date.parse(expectedUpdatedAt.current);
+          if (
+            !Number.isFinite(incomingTime) ||
+            !Number.isFinite(currentTime) ||
+            incomingTime <= currentTime ||
+            typeof incomingData.name !== "string" ||
+            !Array.isArray(incomingData.categories)
+          ) return;
+
+          const incomingTrip = { ...incomingData, id: activeTripId, updatedAt: row.updated_at };
+          tripRef.current = incomingTrip;
+          expectedUpdatedAt.current = row.updated_at;
+          setTrip(incomingTrip);
+          setSaveStatus("saved");
+        },
+      )
+      .subscribe((status) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          setError("A atualização em tempo real não está disponível. Recarregue a página para ver as alterações recentes.");
+        }
+      });
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [activeTripId, client, permission]);
+
   function updateTrip(update: (current: Trip) => Trip) {
     const current = tripRef.current;
-    if (!current || !client || !user) return;
-    const updated = { ...update(current), updatedAt: new Date().toISOString() };
+    if (!current || !client || !user || (permission !== "owner" && permission !== "edit")) return;
+    const previousUpdatedAt = Date.parse(current.updatedAt);
+    const currentTime = Date.parse(new Date().toISOString());
+    const updatedAt = new Date(
+      Math.max(currentTime, Number.isFinite(previousUpdatedAt) ? previousUpdatedAt + 1 : currentTime),
+    ).toISOString();
+    const updated = { ...update(current), updatedAt };
     tripRef.current = updated;
     setTrip(updated);
     setError("");
+    pendingSave.current = true;
     setSaveStatus("saving");
     const version = ++saveVersion.current;
-    saveTrip(client, user.id, updated)
-      .then(() => {
-        if (version === saveVersion.current) setSaveStatus("saved");
+    saveQueue.current = saveQueue.current
+      .catch(() => undefined)
+      .then(async () => {
+        const latestTrip = tripRef.current;
+        if (!latestTrip) return;
+        await saveTrip(client, user.id, latestTrip, expectedUpdatedAt.current);
+        expectedUpdatedAt.current = latestTrip.updatedAt;
+        if (version === saveVersion.current) {
+          pendingSave.current = false;
+          setSaveStatus("saved");
+        }
       })
-      .catch((reason: unknown) => {
+      .catch(async (reason: unknown) => {
         if (version !== saveVersion.current) return;
+        pendingSave.current = false;
         setSaveStatus("error");
-        setError(reason instanceof Error ? reason.message : "Não foi possível salvar as alterações.");
+        const message = reason instanceof Error ? reason.message : "Não foi possível salvar as alterações.";
+        if (message.startsWith("Conflito:")) {
+          try {
+            const latestTrip = await getTrip(client, tripId);
+            if (latestTrip) {
+              tripRef.current = latestTrip;
+              expectedUpdatedAt.current = latestTrip.updatedAt;
+              setTrip(latestTrip);
+            }
+          } catch {
+            setError(`${message} Não foi possível atualizar a cópia local; atualize a página.`);
+            return;
+          }
+          setError(`${message} Suas alterações locais não foram salvas; revise o conteúdo atualizado.`);
+          return;
+        }
+        setError(message);
       });
   }
 
@@ -257,10 +346,10 @@ function TripChecklistContent() {
   }
 
   async function deleteTrip() {
-    if (!client || !user) return;
+    if (!client || !user || permission !== "owner") return;
     if (!window.confirm("Excluir esta viagem e o checklist salvo na sua conta?")) return;
     try {
-      await removeTrip(client, user.id, tripId);
+      await removeTrip(client, tripId);
       router.push("/");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Não foi possível excluir a viagem.");
@@ -303,6 +392,8 @@ function TripChecklistContent() {
     );
   }
 
+  const canEdit = permission === "owner" || permission === "edit";
+  const isOwner = permission === "owner";
   const progress = getTripProgress(trip);
   const visibleCategories = trip.categories
     .map((category) => ({
@@ -332,7 +423,7 @@ function TripChecklistContent() {
         <section className="rounded-[26px] border border-[#174126] bg-[#052210] p-5 text-[#F4F7F5] shadow-[0_16px_48px_rgba(0,0,0,0.2)] sm:p-7">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div className="min-w-0 flex-1">
-              {editingTripName ? (
+              {editingTripName && canEdit ? (
                 <div className="flex max-w-xl items-center gap-2">
                   <input
                     autoFocus
@@ -367,7 +458,7 @@ function TripChecklistContent() {
                     className="flex h-10 w-10 items-center justify-center rounded-full bg-[#0b3219] text-[#9CB3A4] hover:bg-white/10"
                   ><X size={18} /></button>
                 </div>
-              ) : (
+              ) : canEdit ? (
                 <button
                   type="button"
                   onClick={() => { setTripNameDraft(trip.name); setEditingTripName(true); }}
@@ -376,8 +467,10 @@ function TripChecklistContent() {
                   {trip.name}
                   <span className="text-[#9CB3A4] opacity-0 transition group-hover:opacity-100"><Pencil size={15} /></span>
                 </button>
+              ) : (
+                <h1 className="font-display text-2xl tracking-tight text-[#F4F7F5] sm:text-3xl">{trip.name}</h1>
               )}
-              {editingDepartureDate ? (
+              {editingDepartureDate && canEdit ? (
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <label className="sr-only" htmlFor="departure-date">Data da viagem</label>
                   <input
@@ -391,7 +484,7 @@ function TripChecklistContent() {
                   <button type="button" onClick={saveDepartureDate} aria-label="Salvar data" className="flex h-10 w-10 items-center justify-center rounded-full bg-[#29CC81] text-[#03180B]"><Check size={17} /></button>
                   <button type="button" onClick={() => { setDepartureDateDraft(trip.departureDate ?? ""); setEditingDepartureDate(false); }} aria-label="Cancelar data" className="flex h-10 w-10 items-center justify-center rounded-full bg-[#0b3219] text-[#9CB3A4]"><X size={17} /></button>
                 </div>
-              ) : (
+              ) : canEdit ? (
                 <button
                   type="button"
                   onClick={() => setEditingDepartureDate(true)}
@@ -408,8 +501,27 @@ function TripChecklistContent() {
                     : "Adicionar data da viagem"}
                   <Pencil size={12} />
                 </button>
+              ) : trip.departureDate ? (
+                <p className="mt-2 inline-flex min-h-8 items-center gap-2 rounded-full bg-[#30270e] px-3 text-sm font-medium text-[#C29009]">
+                  <CalendarDays size={15} />
+                  {formatCountdown(getCountdownDays(trip.departureDate))}
+                </p>
+              ) : null}
+              {!isOwner && (
+                <p className="mt-3 inline-flex rounded-full bg-white/10 px-3 py-1.5 text-xs text-[#dce8df]">
+                  {permission === "edit" ? "Compartilhada com você · pode editar" : "Compartilhada com você · somente leitura"}
+                </p>
               )}
             </div>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={() => setShowShareDialog(true)}
+                className="inline-flex min-h-10 items-center gap-2 rounded-full bg-white/10 px-4 text-sm font-semibold text-[#F4F7F5] hover:bg-white/15"
+              >
+                <Share2 size={16} /> Compartilhar
+              </button>
+            )}
           </div>
           <div
             className="mt-5 h-1 overflow-hidden rounded-full bg-white/10"
@@ -435,15 +547,19 @@ function TripChecklistContent() {
             <div>
               <p className="section-eyebrow">CHECKLIST PERSONALIZÁVEL</p>
               <h2 className="mt-1 text-2xl font-semibold tracking-tight text-[#29372e]">O que vai na mala?</h2>
-              <p className="mt-1 text-sm text-stone-500">Marque o que já separou. Toque no nome para editar.</p>
+              <p className="mt-1 text-sm text-stone-500">
+                {canEdit ? "Marque o que já separou. Toque no nome para editar." : "Checklist compartilhado em modo de somente leitura."}
+              </p>
             </div>
-            <button
-              type="button"
-              onClick={deleteTrip}
-              className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-stone-500 transition hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
-            >
-              <Trash2 size={14} /> Excluir viagem
-            </button>
+            {isOwner && (
+              <button
+                type="button"
+                onClick={deleteTrip}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-stone-500 transition hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
+              >
+                <Trash2 size={14} /> Excluir viagem
+              </button>
+            )}
           </div>
 
           <div className="category-pills -mx-5 mt-5 flex gap-2 overflow-x-auto px-5 pb-2 sm:mx-0 sm:px-0" aria-label="Filtrar por categoria">
@@ -510,7 +626,7 @@ function TripChecklistContent() {
               return (
                 <section key={category.id} className="overflow-hidden rounded-[22px] border border-[#e8e6dd] bg-white shadow-[0_6px_20px_rgba(54,58,43,0.025)]">
                   <div className="flex items-center gap-2 p-3 sm:p-4">
-                    {editingCategory === category.id ? (
+                    {editingCategory === category.id && canEdit ? (
                       <div className="flex min-h-12 min-w-0 flex-1 items-center gap-3">
                         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#f0f3ed] text-[#537b60]">
                           <CategoryIcon size={19} strokeWidth={1.8} />
@@ -544,26 +660,28 @@ function TripChecklistContent() {
                         <ChevronDown size={18} className={`shrink-0 text-stone-400 transition ${isExpanded ? "rotate-180" : ""}`} />
                       </button>
                     )}
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      <button
-                        type="button"
-                        aria-label={`Renomear ${category.name}`}
-                        title="Renomear categoria"
-                        onClick={() => { setEditingCategory(category.id); setCategoryDraft(category.name); setExpanded((current) => current.includes(category.id) ? current : [...current, category.id]); }}
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-stone-400 hover:bg-white/10 hover:text-[#A88BFF]"
-                      >
-                        <Pencil size={15} />
-                      </button>
-                      <button
-                        type="button"
-                        aria-label={`Excluir categoria ${category.name}`}
-                        title="Excluir categoria"
-                        onClick={() => removeCategory(category.id)}
-                        className="flex h-9 w-9 items-center justify-center rounded-full text-stone-400 hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    </div>
+                    {canEdit && (
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <button
+                          type="button"
+                          aria-label={`Renomear ${category.name}`}
+                          title="Renomear categoria"
+                          onClick={() => { setEditingCategory(category.id); setCategoryDraft(category.name); setExpanded((current) => current.includes(category.id) ? current : [...current, category.id]); }}
+                          className="flex h-9 w-9 items-center justify-center rounded-full text-stone-400 hover:bg-white/10 hover:text-[#A88BFF]"
+                        >
+                          <Pencil size={15} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Excluir categoria ${category.name}`}
+                          title="Excluir categoria"
+                          onClick={() => removeCategory(category.id)}
+                          className="flex h-9 w-9 items-center justify-center rounded-full text-stone-400 hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
+                        >
+                          <Trash2 size={15} />
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   {isExpanded && (
@@ -579,6 +697,7 @@ function TripChecklistContent() {
                                 role="checkbox"
                                 aria-checked={item.checked}
                                 aria-label={`${item.checked ? "Desmarcar" : "Marcar"} ${item.name}`}
+                                disabled={!canEdit}
                                 onClick={() => toggleItem(category.id, item.id)}
                                 className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border transition ${
                                   item.checked
@@ -588,7 +707,7 @@ function TripChecklistContent() {
                               >
                                 {item.checked ? <Check size={14} strokeWidth={2.5} /> : <Circle size={12} />}
                               </button>
-                              {editingItem === item.id ? (
+                              {editingItem === item.id && canEdit ? (
                                 <input
                                   autoFocus
                                   value={itemDraft}
@@ -604,25 +723,27 @@ function TripChecklistContent() {
                                 </span>
                               )}
                               {item.checked && <CircleCheck size={15} className="mr-1 text-[#73917b]" />}
-                              <div className="flex shrink-0 items-center opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
-                                <button
-                                  type="button"
-                                  aria-label={`Editar ${item.name}`}
-                                  onClick={() => { setEditingItem(item.id); setItemDraft(item.name); }}
-                                  className="flex h-8 w-8 items-center justify-center rounded-full text-stone-400 hover:bg-white/10 hover:text-[#A88BFF]"
-                                >                                <Pencil size={15} /></button>
-                                <button
-                                  type="button"
-                                  aria-label={`Remover ${item.name}`}
-                                  onClick={() => removeItem(category.id, item.id)}
-                                  className="flex h-8 w-8 items-center justify-center rounded-full text-stone-400 hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
-                                ><X size={15} /></button>
-                              </div>
+                              {canEdit && (
+                                <div className="flex shrink-0 items-center opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100">
+                                  <button
+                                    type="button"
+                                    aria-label={`Editar ${item.name}`}
+                                    onClick={() => { setEditingItem(item.id); setItemDraft(item.name); }}
+                                    className="flex h-8 w-8 items-center justify-center rounded-full text-stone-400 hover:bg-white/10 hover:text-[#A88BFF]"
+                                  ><Pencil size={15} /></button>
+                                  <button
+                                    type="button"
+                                    aria-label={`Remover ${item.name}`}
+                                    onClick={() => removeItem(category.id, item.id)}
+                                    className="flex h-8 w-8 items-center justify-center rounded-full text-stone-400 hover:bg-[#D43F36]/10 hover:text-[#D43F36]"
+                                  ><X size={15} /></button>
+                                </div>
+                              )}
                             </li>
                           ))}
                         </ul>
                       )}
-                      {filter !== "done" && (
+                      {filter !== "done" && canEdit && (
                         <button
                           type="button"
                           onClick={() => { setQuickCategory(category.id); document.getElementById("quick-add-item")?.focus(); }}
@@ -638,7 +759,7 @@ function TripChecklistContent() {
             })}
           </div>
 
-          {filter !== "done" && (
+          {filter !== "done" && canEdit && (
             <section className="mt-5 rounded-[22px] border border-[#dfe5dc] bg-[#f2f4ef] p-4 sm:p-5">
               <div className="flex items-start gap-3">
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-[#537b60]"><Plus size={18} /></span>
@@ -680,7 +801,7 @@ function TripChecklistContent() {
             </section>
           )}
 
-          {filter === "all" && (
+          {filter === "all" && canEdit && (
             <form onSubmit={addCategory} className="mt-4 flex flex-col gap-2 rounded-[20px] border border-dashed border-[#d8d8ce] bg-white/60 p-4 sm:flex-row">
               <input
                 value={newCategoryName}
@@ -708,10 +829,24 @@ function TripChecklistContent() {
           <Link href="/" className="inline-flex items-center gap-1.5 font-semibold text-[#537b60] hover:text-[#A88BFF]"><ArrowLeft size={14} /> Voltar para suas viagens</Link>
           <span aria-live="polite" className={`inline-flex items-center gap-1.5 ${saveStatus === "error" ? "text-rose-700" : ""}`}>
             <Save size={13} />
-            {saveStatus === "saving" ? "Salvando alterações…" : saveStatus === "error" ? "Falha ao salvar" : "Salvo neste aparelho"}
+            {permission === "read"
+              ? "Somente leitura"
+              : saveStatus === "saving"
+                ? "Salvando alterações…"
+                : saveStatus === "error"
+                  ? "Falha ao salvar"
+                  : "Alterações salvas"}
           </span>
         </div>
       </div>
+      {isOwner && client && showShareDialog && (
+        <TripShareDialog
+          client={client}
+          tripId={trip.id}
+          tripName={trip.name}
+          onClose={() => setShowShareDialog(false)}
+        />
+      )}
     </main>
   );
 }

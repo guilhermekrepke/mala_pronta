@@ -29,9 +29,13 @@ declare global {
 export function VoiceInput({
   onTranscript,
   disabled = false,
+  buttonLabel = "Falar os itens",
+  listeningLabel = "Parar gravação",
 }: {
   onTranscript: (transcript: string) => void;
   disabled?: boolean;
+  buttonLabel?: string;
+  listeningLabel?: string;
 }) {
   const [listening, setListening] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
@@ -99,7 +103,7 @@ export function VoiceInput({
         } disabled:cursor-not-allowed disabled:opacity-50`}
       >
         {listening ? <MicOff size={17} /> : <Mic size={17} />}
-        {listening ? "Parar gravação" : "Falar os itens"}
+        {listening ? listeningLabel : buttonLabel}
       </button>
       <span className="text-xs leading-5 text-stone-500">
         {message || (listening ? "Estou ouvindo… fale em português." : "O navegador transcreve e pode processar o áudio online; o app não guarda a gravação.")}

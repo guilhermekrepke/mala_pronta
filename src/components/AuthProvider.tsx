@@ -10,6 +10,7 @@ type AuthContextValue = {
   user: User | null;
   loading: boolean;
   error: string;
+  recoveryMode: boolean;
 };
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -19,14 +20,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(Boolean(client));
   const [error, setError] = useState("");
+  const [recoveryMode, setRecoveryMode] = useState(false);
 
   useEffect(() => {
     if (!client) return;
 
     let active = true;
-    const { data: { subscription } } = client.auth.onAuthStateChange((_event, session: Session | null) => {
+    const { data: { subscription } } = client.auth.onAuthStateChange((event, session: Session | null) => {
       if (!active) return;
       setUser(session?.user ?? null);
+      setRecoveryMode(event === "PASSWORD_RECOVERY");
       setLoading(false);
       setError("");
     });
@@ -53,8 +56,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const configured = Boolean(client);
   const value = useMemo(
-    () => ({ client, configured, user, loading, error }),
-    [client, configured, user, loading, error],
+    () => ({ client, configured, user, loading, error, recoveryMode }),
+    [client, configured, user, loading, error, recoveryMode],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
